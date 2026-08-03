@@ -1,0 +1,17 @@
+{
+  "name": "CENTAD Reward Display",
+  "short_name": "CENTAD",
+  "description": "Contingent visual and auditory reward display for infant crawling rehabilitation.",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
+  "orientation": "landscape",
+  "background_color": "#123243",
+  "theme_color": "#8FD8F7",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

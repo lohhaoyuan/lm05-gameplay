@@ -1,0 +1,1007 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CENTAD Reward Display</title>
+
+<!-- Lock the viewport: no zoom, no rubber-banding, extend under the notch/home bar. -->
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+
+<!-- Launches full-screen (no browser chrome) when added to the iPad home screen. -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="CENTAD">
+<meta name="theme-color" content="#8FD8F7">
+
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;              /* no scrollbars, ever */
+    background: #8FD8F7;
+    touch-action: none;            /* no pinch-zoom / double-tap-zoom */
+    overscroll-behavior: none;     /* no pull-to-refresh */
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  /* The canvas fills the viewport. dvh keeps it correct while iOS
+     shows/hides its toolbars; vh is the fallback for older engines. */
+  #stage {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    width: 100dvw;
+    height: 100dvh;
+  }
+
+  /* "Tap to start" gate. Browsers refuse to make sound until the user
+     gestures, so we cannot begin until this is dismissed. Adult-facing,
+     so text here is fine — the infant view behind it has none. */
+  #gate {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5vh;
+    background: #123243;
+    color: #ffffff;
+    font: 500 clamp(17px, 3.2vh, 30px)/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    letter-spacing: 0.04em;
+    cursor: pointer;
+  }
+  #gate.gone { display: none; }
+
+  #gate .ring {
+    width: clamp(90px, 18vh, 190px);
+    height: clamp(90px, 18vh, 190px);
+    border-radius: 50%;
+    background: #F0492E;
+    border: 6px solid #111111;
+    animation: pulse 2.2s ease-in-out infinite;
+  }
+  @keyframes pulse {
+    0%, 100% { transform: scale(1);    }
+    50%      { transform: scale(1.11); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    #gate .ring { animation: none; }
+  }
+
+  /* Debug-only readout. Never rendered when DEBUG is off. */
+  #hud {
+    position: fixed;
+    top: max(10px, env(safe-area-inset-top));
+    left: max(10px, env(safe-area-inset-left));
+    z-index: 20;
+    padding: 8px 11px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.62);
+    color: #ffffff;
+    font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    white-space: pre;
+    pointer-events: none;
+  }
+  #hud[hidden] { display: none; }
+</style>
+</head>
+
+<body>
+  <canvas id="stage"></canvas>
+
+  <div id="gate">
+    <div class="ring"></div>
+    <div>tap to start</div>
+  </div>
+
+  <div id="hud" hidden></div>
+
+<script>
+"use strict";
+/* ============================================================================
+   CENTAD — infant contingent-reward display
+   ----------------------------------------------------------------------------
+   A cartoon dog walks/runs across a looping landscape. Everything visible and
+   audible is a function of ONE number, `drive` (0..1), pushed in from outside:
+
+       window.setDrive(v)        // clamps to 0..1
+       window.getDrive()         // last commanded value
+       window.setContingency(b)  // true = follow drive, false = fixed rate
+
+   Nothing in the renderer knows or cares where `drive` came from. Today it is
+   the debug keyboard; tomorrow it can be a BLE force sensor calling setDrive()
+   at ~20 Hz. No other input path exists, deliberately.
+
+   Canvas notes for readers who know JS but not canvas: we clear and redraw the
+   entire frame every tick inside requestAnimationFrame. There are no sprites or
+   scene graph — `draw*()` functions issue path commands against a 2D context.
+   All geometry is authored against a fixed 1280x720 "design space" and then
+   multiplied by `S`, so the artwork is identical at any screen size.
+   ========================================================================== */
+
+
+/* ==========================================================================
+   1. CONFIG
+   ========================================================================== */
+
+// Master debug switch. Either flip this to true, or append ?debug=1 to the URL.
+const DEBUG_DEFAULT = false;
+const DEBUG = DEBUG_DEFAULT ||
+              new URLSearchParams(location.search).get("debug") === "1";
+
+// Exponential smoothing time constant for `drive`, in seconds. The filter
+// reaches ~63% of a step in TAU and ~80% in 1.6*TAU, so 0.09 s puts a visible
+// response inside ~150 ms while still absorbing sensor jitter.
+const SMOOTH_TAU = 0.09;
+
+// Debug spacebar: seconds to travel the full 0..1 range in either direction.
+// Slow enough to read as a baby speeding up, not a switch being thrown.
+const RAMP_SECONDS = 0.40;
+
+// Rate used when contingency is OFF (the control condition). Chosen to sit in
+// the middle of the range so the display looks completely ordinary.
+const FIXED_DRIVE = 0.45;
+
+// Below this drive the legs settle to a standing pose and audio goes silent.
+const DEAD_ZONE = 0.045;
+
+// Top scroll speed, in design-space px/sec, at drive = 1.
+const MAX_SPEED = 480;
+
+// Palette. Saturated, few colours, everything separated by heavy black line.
+const C = {
+  skyTop:   "#A9E5FB",
+  skyLow:   "#79CCF0",
+  sun:      "#FFD43D",
+  cloud:    "#FFFFFF",
+  hillFar:  "#56C79E",
+  hillNear: "#37AE68",
+  grass:    "#6ED04E",
+  soil:     "#C8873F",
+  tuft:     "#4CAE34",
+  leaf:     "#2E9E55",
+  trunk:    "#8B5A2B",
+  body:     "#F0492E",
+  bodyFar:  "#BF3823",   // limbs on the far side, darkened for depth
+  belly:    "#FFC7A6",
+  muzzle:   "#FFF2D8",
+  eye:      "#FFFFFF",
+  ink:      "#141414",   // every outline
+};
+
+
+/* ==========================================================================
+   2. DRIVE — the single source of truth
+   ========================================================================== */
+
+let driveRaw    = 0.0;   // last value handed to setDrive()
+let driveSmooth = 0.0;   // filtered value that the renderer and audio read
+let contingency = true;
+
+/** Clamp helper used everywhere. */
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+/**
+ * The one public write path. Safe to call at any rate — 20 Hz, 60 Hz, bursty.
+ * Non-finite input is ignored rather than poisoning the filter with NaN.
+ */
+window.setDrive = function setDrive(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return;
+  driveRaw = clamp01(n);
+};
+
+/** Last commanded drive (unsmoothed). */
+window.getDrive = function getDrive() {
+  return driveRaw;
+};
+
+/**
+ * Contingency OFF makes the display ignore `drive` and animate at a steady
+ * moderate rate. This is an experimental control condition, not a debug aid:
+ * the transition is routed through the same smoothing filter as everything
+ * else, so there is no snap, no flicker, and nothing on screen that could tell
+ * an observer — or the infant — which mode is running.
+ */
+window.setContingency = function setContingency(on) {
+  contingency = !!on;
+};
+
+/** Advance the smoothing filter. Frame-rate independent. */
+function updateDrive(dt) {
+  const target = contingency ? driveRaw : FIXED_DRIVE;
+  // 1 - e^(-dt/tau) is the correct per-frame blend factor for a first-order
+  // low-pass, and stays stable whether dt is 4 ms or 40 ms.
+  const k = 1 - Math.exp(-dt / SMOOTH_TAU);
+  driveSmooth += (target - driveSmooth) * k;
+  if (driveSmooth < 0.0005) driveSmooth = 0;   // settle cleanly to true zero
+}
+
+
+/* ==========================================================================
+   3. CANVAS + SIZING
+   ========================================================================== */
+
+const canvas = document.getElementById("stage");
+const ctx = canvas.getContext("2d", { alpha: false });
+
+let W = 0, H = 0;   // logical (CSS pixel) size — all drawing uses these
+let S = 1;          // design-space -> CSS pixel scale factor
+let groundY = 0;    // y of the ground line
+let heroX = 0;      // x the dog is pinned to (the world moves, not the dog)
+
+function resize() {
+  // Back the canvas with devicePixelRatio physical pixels so a retina iPad
+  // renders crisp, then scale the context so we can keep thinking in CSS px.
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const cssW = canvas.clientWidth  || window.innerWidth;
+  const cssH = canvas.clientHeight || window.innerHeight;
+
+  canvas.width  = Math.max(1, Math.round(cssW * dpr));
+  canvas.height = Math.max(1, Math.round(cssH * dpr));
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  W = cssW;
+  H = cssH;
+  S = Math.max(0.2, Math.min(W / 1280, H / 720));
+  groundY = H * 0.80;
+  heroX = W * 0.40;
+}
+
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 120));
+if (window.visualViewport) window.visualViewport.addEventListener("resize", resize);
+resize();
+
+
+/* ==========================================================================
+   4. SCENE STATE
+   ========================================================================== */
+
+let scrollX   = 0;    // world distance travelled, design-space px
+let walkPhase = 0;    // radians; one full 2*PI is one complete stride
+let clock     = 0;    // seconds since load, for idle animation
+
+let blinkCountdown = 2.5;   // seconds until the next blink
+let blinkLeft      = 0;     // seconds remaining in the current blink
+
+const BLINK_DURATION = 0.16;
+
+function updateScene(dt, d) {
+  clock += dt;
+
+  // Speed and step rate are coupled through stride length, so the feet stay
+  // roughly planted instead of skating. Stride lengthens as the dog speeds up,
+  // as a real gait does. The constants are chosen to keep leg frequency inside
+  // ~0.2–1.8 Hz across the whole drive range: fast enough to read as running,
+  // never fast enough to strobe. A perfectly slip-free gait would need ~4 Hz
+  // legs at full speed, which is worse for an infant than a little foot slip.
+  const speed  = d * MAX_SPEED;                 // design px / sec
+  const stride = 118 * (1 + 1.3 * d);           // design px / stride
+  scrollX   += speed * dt;
+  walkPhase += (speed / stride) * Math.PI * 2 * dt;
+
+  // Keep the accumulators bounded so precision never degrades in a long session.
+  if (scrollX > 1e7) scrollX -= 1e7;
+  if (walkPhase > Math.PI * 2) walkPhase -= Math.PI * 2;
+
+  // Blink on a randomised 2.5–6.5 s interval. Runs at every drive level; the
+  // dog must never look frozen, even standing perfectly still.
+  blinkCountdown -= dt;
+  if (blinkLeft > 0) {
+    blinkLeft -= dt;
+  } else if (blinkCountdown <= 0) {
+    blinkLeft = BLINK_DURATION;
+    blinkCountdown = 2.5 + Math.random() * 4;
+  }
+}
+
+/** 1 = eyes wide open, 0 = fully shut. Smooth across the blink. */
+function eyeOpenness() {
+  if (blinkLeft <= 0) return 1;
+  const u = 1 - blinkLeft / BLINK_DURATION;      // 0 -> 1 across the blink
+  return Math.abs(Math.cos(u * Math.PI));        // 1 -> 0 -> 1
+}
+
+
+/* ==========================================================================
+   5. DRAWING HELPERS
+   ========================================================================== */
+
+/** Outline weight, in CSS px. Every shape gets the same heavy black line. */
+function ink(scale) {
+  ctx.lineWidth = 8 * S * (scale || 1);
+  ctx.strokeStyle = C.ink;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+}
+
+/** Filled + outlined ellipse. */
+function blob(x, y, rx, ry, fill, rot) {
+  ctx.beginPath();
+  ctx.ellipse(x, y, rx, ry, rot || 0, 0, Math.PI * 2);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ink();
+  ctx.stroke();
+}
+
+/** Filled + outlined circle. */
+function disc(x, y, r, fill, inkScale) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ink(inkScale);
+  ctx.stroke();
+}
+
+/**
+ * A limb: a black "casing" stroke with the body colour drawn slightly thinner
+ * on top. Two strokes of the same polyline give a clean outlined tube for far
+ * less work than building an outline path.
+ */
+function limb(pts, color, thickness) {
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  ctx.beginPath();
+  ctx.moveTo(pts[0], pts[1]);
+  for (let i = 2; i < pts.length; i += 2) ctx.lineTo(pts[i], pts[i + 1]);
+
+  ctx.strokeStyle = C.ink;
+  ctx.lineWidth = thickness + 8 * S;
+  ctx.stroke();
+
+  ctx.strokeStyle = color;
+  ctx.lineWidth = thickness;
+  ctx.stroke();
+}
+
+
+/* ==========================================================================
+   6. BACKGROUND
+   ========================================================================== */
+
+/**
+ * Calls `cb(x)` once per repeat of `period` across the screen, with `x` shifted
+ * by `offset`. Because every repeat draws identical content and the offset is
+ * taken modulo the period, the loop is mathematically seamless — the infant
+ * never sees a seam and the dog never arrives anywhere.
+ */
+function repeatAcross(period, offset, cb) {
+  const shift = ((offset % period) + period) % period;
+  const count = Math.ceil(W / period) + 2;
+  for (let i = -1; i <= count; i++) cb(i * period - shift);
+}
+
+/**
+ * A rolling hill band. y is a pure function of (x + offset), so scrolling it is
+ * automatically seamless with no bookkeeping at all.
+ */
+function drawHills(offset, baseY, amp, wave, fill) {
+  const step = 10;
+  ctx.beginPath();
+  ctx.moveTo(-step, H);
+  for (let x = -step; x <= W + step; x += step) {
+    const y = baseY - amp * (0.5 + 0.5 * Math.cos((x + offset) * Math.PI * 2 / wave));
+    ctx.lineTo(x, y);
+  }
+  ctx.lineTo(W + step, H);
+  ctx.closePath();
+  ctx.fillStyle = fill;
+  ctx.fill();
+
+  // Stroke only the crest, not the off-screen closing edges.
+  ctx.beginPath();
+  for (let x = -step; x <= W + step; x += step) {
+    const y = baseY - amp * (0.5 + 0.5 * Math.cos((x + offset) * Math.PI * 2 / wave));
+    if (x === -step) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ink(0.8);
+  ctx.stroke();
+}
+
+function drawCloud(x, y, r) {
+  ctx.beginPath();
+  ctx.arc(x - r * 0.85, y + r * 0.15, r * 0.70, 0, Math.PI * 2);
+  ctx.arc(x,             y,            r,        0, Math.PI * 2);
+  ctx.arc(x + r * 0.90,  y + r * 0.20, r * 0.62, 0, Math.PI * 2);
+  ctx.fillStyle = C.cloud;
+  ctx.fill();
+  ink(0.75);
+  ctx.stroke();
+}
+
+function drawTree(x, baseYPos, h) {
+  const w = h * 0.16;
+  // Trunk
+  ctx.beginPath();
+  ctx.moveTo(x, baseYPos);
+  ctx.lineTo(x, baseYPos - h * 0.52);
+  ctx.strokeStyle = C.ink;
+  ctx.lineWidth = w + 8 * S;
+  ctx.lineCap = "round";
+  ctx.stroke();
+  ctx.strokeStyle = C.trunk;
+  ctx.lineWidth = w;
+  ctx.stroke();
+  // Canopy: three overlapping discs, no fine detail
+  disc(x,             baseYPos - h * 0.78, h * 0.34, C.leaf);
+  disc(x - h * 0.26,  baseYPos - h * 0.60, h * 0.26, C.leaf);
+  disc(x + h * 0.26,  baseYPos - h * 0.60, h * 0.26, C.leaf);
+}
+
+function drawBackground() {
+  // --- Sky: flat, uncluttered, only the faintest gradient ------------------
+  const sky = ctx.createLinearGradient(0, 0, 0, groundY);
+  sky.addColorStop(0, C.skyTop);
+  sky.addColorStop(1, C.skyLow);
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, W, groundY + 1);
+
+  // --- Sun: fixed in the corner, never moves, never flashes ----------------
+  disc(W - 150 * S, 120 * S, 66 * S, C.sun);
+
+  // --- Clouds: slowest parallax layer --------------------------------------
+  const cloudPeriod = 620 * S;
+  repeatAcross(cloudPeriod, scrollX * S * 0.12, (x) => {
+    drawCloud(x + 0.14 * cloudPeriod, 110 * S, 40 * S);
+    drawCloud(x + 0.62 * cloudPeriod, 190 * S, 30 * S);
+  });
+
+  // --- Two hill bands, different speeds, for depth -------------------------
+  drawHills(scrollX * S * 0.28, groundY - 130 * S, 62 * S, 900 * S, C.hillFar);
+  drawHills(scrollX * S * 0.55, groundY -  46 * S, 46 * S, 620 * S, C.hillNear);
+
+  // --- Trees, just behind the ground plane ---------------------------------
+  const treePeriod = 700 * S;
+  repeatAcross(treePeriod, scrollX * S * 0.85, (x) => {
+    drawTree(x + 0.20 * treePeriod, groundY + 4 * S, 190 * S);
+    drawTree(x + 0.68 * treePeriod, groundY + 4 * S, 140 * S);
+  });
+
+  // --- Ground: solid soil band with a bold grass lip ------------------------
+  ctx.fillStyle = C.soil;
+  ctx.fillRect(0, groundY, W, H - groundY);
+
+  ctx.fillStyle = C.grass;
+  ctx.fillRect(0, groundY, W, 30 * S);
+
+  ctx.beginPath();
+  ctx.moveTo(0, groundY);
+  ctx.lineTo(W, groundY);
+  ink(0.9);
+  ctx.stroke();
+
+  // --- Grass tufts on the ground plane, full-speed parallax -----------------
+  // These are the fastest-moving elements, and the clearest cue that the world
+  // is travelling. Kept big and blunt — no fine blades to shimmer at speed.
+  const tuftPeriod = 190 * S;
+  repeatAcross(tuftPeriod, scrollX * S, (x) => {
+    const tx = x + tuftPeriod * 0.5;
+    ctx.beginPath();
+    ctx.moveTo(tx - 26 * S, groundY + 26 * S);
+    ctx.quadraticCurveTo(tx, groundY - 26 * S, tx + 26 * S, groundY + 26 * S);
+    ctx.closePath();
+    ctx.fillStyle = C.tuft;
+    ctx.fill();
+    ink(0.6);
+    ctx.stroke();
+  });
+}
+
+
+/* ==========================================================================
+   7. THE ANIMAL
+   ========================================================================== */
+
+// Size of the dog relative to the scene. All dog geometry below is authored in
+// design-space units and multiplied by `A` (= S * DOG_SCALE), so the whole
+// animal can be resized with this one number without disturbing the landscape.
+const DOG_SCALE = 0.82;
+
+// How hard the knee folds during the airborne part of the stride.
+const FLEX_K = 0.55;
+
+// The four legs. `x` is the hip position along the body, `phase` its offset in
+// the stride, `back` whether the knee folds backwards (hind legs do, front legs
+// do not). Far-side legs are listed first so they draw behind the body.
+const LEGS = [
+  { x: -96, phase: Math.PI,           back: true,  far: true,  w: 22 },
+  { x:  58, phase: Math.PI * 0.5,     back: false, far: true,  w: 22 },
+  { x: -78, phase: Math.PI * 1.5,     back: true,  far: false, w: 24 },
+  { x:  76, phase: 0,                 back: false, far: false, w: 24 },
+];
+
+/**
+ * Knee and foot position for one leg, relative to its hip.
+ *
+ *   thigh angle  = swing * sin(phase)   — measured from straight down
+ *   knee bend    = folds during the forward swing only, so the foot lifts and
+ *                  clears the ground on the way through and straightens out
+ *                  again before it is planted
+ */
+function legPose(A, phase, swing, backwardKnee) {
+  const L1 = 48 * A;                     // thigh
+  const L2 = 52 * A;                     // shin
+  const a = swing * Math.sin(phase);
+  // Positive cos(phase) == swinging forward == the airborne half of the cycle.
+  const flex = Math.max(0, Math.cos(phase)) * swing * FLEX_K;
+  const b = backwardKnee ? a + flex : a - flex;
+
+  const kdx = L1 * Math.sin(a);
+  const kdy = L1 * Math.cos(a);
+  return { kdx, kdy, fdx: kdx + L2 * Math.sin(b), fdy: kdy + L2 * Math.cos(b) };
+}
+
+function drawLeg(A, hx, hy, pose, color, thickness) {
+  const kx = hx + pose.kdx, ky = hy + pose.kdy;
+  const fx = hx + pose.fdx, fy = hy + pose.fdy;
+
+  limb([hx, hy, kx, ky, fx, fy], color, thickness);
+
+  // Paw
+  ctx.beginPath();
+  ctx.ellipse(fx, fy + 2 * A, 17 * A, 11 * A, 0, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.fill();
+  ink(0.7);
+  ctx.stroke();
+}
+
+function drawDog(d) {
+  const A = S * DOG_SCALE;
+  // How "awake" the gait is. Fades the legs to a clean standing pose as drive
+  // approaches zero, so a stopped dog stands rather than freezing mid-stride.
+  const gait = clamp01((d - 0.004) / DEAD_ZONE);
+  const gaitEase = gait * gait * (3 - 2 * gait);          // smoothstep
+
+  const swing = (0.28 + 0.32 * d) * gaitEase;
+
+  // Slow breathing at rest, taken over by the running bounce as drive rises.
+  const breathAmp = 0.030 * (1 - 0.75 * d);
+  const breath = 1 + breathAmp * Math.sin(clock * (Math.PI * 2 / 3.6));
+
+  const bodyY = -150 * A;   // body centre, measured up from the ground line
+  const hipY  = -100 * A;   // hips sit inside the body so leg roots are hidden
+
+  // Pose every leg first, then lower the whole body until the leg that reaches
+  // furthest is exactly touching the ground. A swung leg cannot reach as far
+  // down as a straight one, so holding the body at a fixed height would leave
+  // the dog floating mid-stride. Deriving the height from the legs instead
+  // guarantees a planted foot at all times and produces the running bounce for
+  // free, without a hand-tuned bob that has to be kept in sync with the gait.
+  const poses = LEGS.map((L) => legPose(A, walkPhase + L.phase, swing, L.back));
+  let lowestFoot = -Infinity;
+  for (let i = 0; i < poses.length; i++) {
+    lowestFoot = Math.max(lowestFoot, hipY + poses[i].fdy);
+  }
+
+  ctx.save();
+  ctx.translate(heroX, groundY - lowestFoot);
+
+  const headNod = Math.sin(walkPhase * 2) * 6 * A * d * gaitEase;
+  const headX = 130 * A;
+  const headY = -250 * A + headNod;
+
+  // ---- Tail: gentle idle sway, real wag once moving -----------------------
+  const tailAng = 0.22 * Math.sin(clock * 1.6) + 0.55 * d * Math.sin(walkPhase * 2);
+  ctx.save();
+  ctx.translate(-96 * A, bodyY - 10 * A);
+  ctx.rotate(-0.95 + tailAng);
+  limb([0, 0, -22 * A, -26 * A, -30 * A, -58 * A], C.body, 26 * A);
+  ctx.restore();
+
+  // ---- Far pair of legs ---------------------------------------------------
+  // Darkened for depth, and offset along x so that at rest — when every leg is
+  // vertical — they do not hide exactly behind the near pair. Without that
+  // offset a standing dog reads as having only two legs.
+  for (let i = 0; i < LEGS.length; i++) {
+    if (LEGS[i].far) {
+      drawLeg(A, LEGS[i].x * A, hipY, poses[i], C.bodyFar, LEGS[i].w * A);
+    }
+  }
+
+  // ---- Neck ---------------------------------------------------------------
+  // Drawn before the body so the body covers its root; the head covers the far
+  // end. What is left is a clean taper between the two.
+  limb([58 * A, bodyY - 8 * A, headX - 12 * A, headY + 56 * A], C.body, 48 * A);
+
+  // ---- Body ---------------------------------------------------------------
+  ctx.save();
+  ctx.translate(0, bodyY);
+  ctx.scale(1, breath);                 // breathing only stretches vertically
+  blob(0, 0, 105 * A, 58 * A, C.body);
+  // Belly patch: a second big simple shape, no texture
+  ctx.beginPath();
+  ctx.ellipse(6 * A, 24 * A, 70 * A, 28 * A, 0, 0, Math.PI * 2);
+  ctx.fillStyle = C.belly;
+  ctx.fill();
+  ctx.restore();
+
+  // ---- Near pair of legs ---------------------------------------------------
+  for (let i = 0; i < LEGS.length; i++) {
+    if (!LEGS[i].far) {
+      drawLeg(A, LEGS[i].x * A, hipY, poses[i], C.body, LEGS[i].w * A);
+    }
+  }
+
+  // ---- Head ----------------------------------------------------------------
+  // Deliberately front-facing on a side-on body: infants preferentially attend
+  // to faces, so the face must point at the viewer even though the dog travels
+  // left to right. Head is oversized for the same reason.
+
+  // Ears: big, high contrast, slight lag behind the head bob
+  const earFlop = Math.sin(walkPhase * 2 - 0.6) * 0.16 * d * gaitEase;
+  for (const side of [-1, 1]) {
+    ctx.save();
+    ctx.translate(headX + side * 60 * A, headY - 34 * A);
+    ctx.rotate(side * (0.38 + earFlop));
+    blob(0, 20 * A, 24 * A, 41 * A, C.bodyFar);
+    ctx.restore();
+  }
+
+  disc(headX, headY, 72 * A, C.body);
+
+  // Muzzle
+  blob(headX, headY + 36 * A, 46 * A, 31 * A, C.muzzle);
+
+  // Nose
+  blob(headX, headY + 16 * A, 15 * A, 12 * A, C.ink);
+
+  // Smile: two short arcs under the nose
+  ctx.beginPath();
+  ctx.moveTo(headX, headY + 27 * A);
+  ctx.quadraticCurveTo(headX - 10 * A, headY + 48 * A, headX - 24 * A, headY + 38 * A);
+  ctx.moveTo(headX, headY + 27 * A);
+  ctx.quadraticCurveTo(headX + 10 * A, headY + 48 * A, headX + 24 * A, headY + 38 * A);
+  ink(0.6);
+  ctx.stroke();
+
+  // Eyes. Vertical scale carries the blink; the black pupil against white
+  // against the heavy outline is the highest-contrast element on screen.
+  const open = eyeOpenness();
+  for (const side of [-1, 1]) {
+    const ex = headX + side * 31 * A;
+    const ey = headY - 21 * A;
+    ctx.save();
+    ctx.translate(ex, ey);
+    ctx.scale(1, Math.max(0.06, open));
+    disc(0, 0, 23 * A, C.eye, 0.8);
+    ctx.beginPath();
+    ctx.arc(side * 3 * A, 2 * A, 12 * A, 0, Math.PI * 2);
+    ctx.fillStyle = C.ink;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+
+/* ==========================================================================
+   8. AUDIO
+   ========================================================================== */
+/*
+   Two generated layers, no files:
+
+     pad     — a soft sustained chord. Its gain and filter cutoff track `drive`
+               continuously, so effort produces an *immediate* audible change
+               even between melody notes. This matters: an infant may not be
+               looking at the screen at all, so sound is a first-class reward
+               channel, not decoration.
+
+     melody  — a pentatonic loop. Pentatonic means no interval can land sour
+               whatever order the notes fall in. Tempo and transposition both
+               rise with drive. Every note gets a soft attack and a long decay
+               so nothing is percussive or startling.
+*/
+const Sound = (() => {
+  let ac = null;
+  let master, padGain, padFilter, melGain, melFilter;
+  const padOsc = [];
+
+  let ready = false;
+  let muted = false;
+  let level = 0;                 // most recent drive value
+  let nextNoteAt = 0;
+  let step = 0;
+  let timer = null;
+
+  // C major pentatonic over two octaves.
+  const SCALE = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21]
+    .map((s) => 261.63 * Math.pow(2, s / 12));
+
+  // A wandering, non-resolving 16-step figure — pleasant on endless repeat.
+  const PATTERN = [0, 2, 4, 3, 5, 4, 2, 1, 3, 5, 6, 5, 4, 2, 1, 0];
+
+  const PAD_BASE = [130.81, 130.81 * 1.006, 196.00];   // C3, C3 detuned, G3
+
+  function init() {
+    if (ready) return;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ac = new AC();
+
+    master = ac.createGain();
+    master.gain.value = muted ? 0 : 0.9;
+    master.connect(ac.destination);
+
+    // Pad chain
+    padFilter = ac.createBiquadFilter();
+    padFilter.type = "lowpass";
+    padFilter.frequency.value = 500;
+    padGain = ac.createGain();
+    padGain.gain.value = 0;
+    padFilter.connect(padGain).connect(master);
+
+    for (const f of PAD_BASE) {
+      const o = ac.createOscillator();
+      o.type = "sine";
+      o.frequency.value = f;
+      o.connect(padFilter);
+      o.start();
+      padOsc.push({ osc: o, base: f });
+    }
+
+    // Melody chain — lowpass keeps the triangle wave warm, never brittle
+    melFilter = ac.createBiquadFilter();
+    melFilter.type = "lowpass";
+    melFilter.frequency.value = 2200;
+    melGain = ac.createGain();
+    melGain.gain.value = 1;
+    melFilter.connect(melGain).connect(master);
+
+    nextNoteAt = ac.currentTime + 0.1;
+    timer = setInterval(schedule, 25);
+    ready = true;
+  }
+
+  function note(freq, at, dur, vel) {
+    const o = ac.createOscillator();
+    o.type = "triangle";
+    o.frequency.value = freq;
+
+    const g = ac.createGain();
+    g.gain.setValueAtTime(0.0001, at);
+    g.gain.linearRampToValueAtTime(vel, at + 0.045);          // soft attack
+    g.gain.exponentialRampToValueAtTime(0.0001, at + dur);    // long release
+
+    o.connect(g).connect(melFilter);
+    o.start(at);
+    o.stop(at + dur + 0.05);
+  }
+
+  /**
+   * Lookahead scheduler. Web Audio needs notes queued slightly ahead of time to
+   * be sample-accurate, but we only look 120 ms ahead so a change in `drive`
+   * still takes effect almost immediately.
+   */
+  function schedule() {
+    if (!ready || ac.state !== "running") return;
+    const now = ac.currentTime;
+    if (nextNoteAt < now) nextNoteAt = now;   // recover after a hidden tab
+
+    while (nextNoteAt < now + 0.12) {
+      const rate = 1.1 + 5.2 * level;                      // notes per second
+      if (level > DEAD_ZONE) {
+        const transpose = Math.pow(2, (level * 7) / 12);   // up to a fifth
+        const dur = Math.min(0.55, 0.95 / rate);
+        note(SCALE[PATTERN[step % PATTERN.length]] * transpose,
+             nextNoteAt, dur, 0.16 + 0.20 * level);
+        step++;
+      }
+      nextNoteAt += 1 / rate;
+    }
+  }
+
+  return {
+    start() {
+      init();
+      if (ac && ac.state === "suspended") ac.resume();
+    },
+
+    /** Called every frame with the smoothed drive. */
+    update(d) {
+      level = d;
+      if (!ready) return;
+      const t = ac.currentTime;
+      const silent = d <= DEAD_ZONE;
+
+      // setTargetAtTime glides the parameter instead of stepping it, which
+      // avoids clicks — 60 ms is fast enough to still feel contingent.
+      padGain.gain.setTargetAtTime(silent ? 0 : 0.10 * Math.pow(d, 0.7), t, 0.06);
+      padFilter.frequency.setTargetAtTime(500 + 2600 * d, t, 0.06);
+
+      const transpose = Math.pow(2, (d * 7) / 12);
+      for (const p of padOsc) {
+        p.osc.frequency.setTargetAtTime(p.base * transpose, t, 0.08);
+      }
+    },
+
+    setMuted(m) {
+      muted = m;
+      if (ready) master.gain.setTargetAtTime(m ? 0 : 0.9, ac.currentTime, 0.02);
+    },
+
+    isMuted() { return muted; },
+  };
+})();
+
+
+/* ==========================================================================
+   9. DEBUG INPUT
+   ========================================================================== */
+/*
+   Everything below is inert unless DEBUG is on. It is a stand-in for the real
+   sensor: it does nothing but call window.setDrive(), the same entry point a
+   BLE bridge would use. Nothing downstream knows the difference.
+*/
+
+let spaceHeld = false;
+let rampValue = 0;
+
+function updateDebugInput(dt) {
+  if (!DEBUG) return;
+  // Linear ramp toward 1 while held, back to 0 when released.
+  const dir = spaceHeld ? 1 : -1;
+  rampValue = clamp01(rampValue + dir * (dt / RAMP_SECONDS));
+  // Only drive from the ramp while it is actually doing something, so the
+  // number keys can hold a level without the ramp fighting them.
+  if (spaceHeld || rampValue > 0) window.setDrive(rampValue);
+}
+
+if (DEBUG) {
+  const hud = document.getElementById("hud");
+  hud.hidden = false;
+
+  window.addEventListener("keydown", (e) => {
+    if (e.code === "Space") {
+      e.preventDefault();
+      if (!e.repeat) spaceHeld = true;
+      return;
+    }
+    if (e.repeat) return;
+
+    if (e.key >= "0" && e.key <= "9") {
+      const v = Number(e.key) / 10;      // 0 -> 0.0 ... 9 -> 0.9
+      rampValue = v;
+      window.setDrive(v);
+    } else if (e.key === "c" || e.key === "C") {
+      window.setContingency(!contingency);
+    } else if (e.key === "m" || e.key === "M") {
+      Sound.setMuted(!Sound.isMuted());
+    }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "Space") {
+      e.preventDefault();
+      spaceHeld = false;
+    }
+  });
+}
+
+// FPS readout, refreshed a few times a second so the HUD does not thrash layout.
+let fpsAvg = 60;
+let hudCountdown = 0;
+
+function updateHud(dt) {
+  if (!DEBUG) return;
+  fpsAvg += ((dt > 0 ? 1 / dt : 60) - fpsAvg) * 0.08;
+  hudCountdown -= dt;
+  if (hudCountdown > 0) return;
+  hudCountdown = 0.15;
+
+  document.getElementById("hud").textContent =
+    "drive (in)  " + driveRaw.toFixed(3) + "\n" +
+    "drive (out) " + driveSmooth.toFixed(3) + "\n" +
+    "contingency " + (contingency ? "ON" : "OFF") + "\n" +
+    "audio       " + (Sound.isMuted() ? "MUTED" : "on") + "\n" +
+    "fps         " + fpsAvg.toFixed(0);
+}
+
+
+/* ==========================================================================
+   10. MAIN LOOP
+   ========================================================================== */
+
+let lastT = performance.now();
+
+function frame(now) {
+  // Clamp dt so returning from a backgrounded tab does not teleport the scene.
+  let dt = (now - lastT) / 1000;
+  lastT = now;
+  if (!(dt > 0)) dt = 1 / 60;
+  if (dt > 0.05) dt = 0.05;
+
+  updateDebugInput(dt);
+  updateDrive(dt);
+
+  const d = driveSmooth;
+
+  updateScene(dt, d);
+  Sound.update(d);
+
+  drawBackground();
+  drawDog(d);
+
+  updateHud(dt);
+  requestAnimationFrame(frame);
+}
+
+requestAnimationFrame(frame);
+
+
+/* ==========================================================================
+   11. PLATFORM: wake lock, start gate, offline
+   ========================================================================== */
+
+let wakeLock = null;
+
+async function requestWakeLock() {
+  try {
+    if ("wakeLock" in navigator) {
+      wakeLock = await navigator.wakeLock.request("screen");
+      wakeLock.addEventListener("release", () => { wakeLock = null; });
+    }
+  } catch (_) {
+    // Denied or unsupported — not fatal, the display still runs.
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") requestWakeLock();
+});
+
+// The gate exists purely to collect the user gesture that browsers require
+// before an AudioContext may produce sound.
+const gate = document.getElementById("gate");
+
+function begin() {
+  gate.classList.add("gone");
+  Sound.start();
+  requestWakeLock();
+  // Full-screen removes the remaining browser chrome when not launched from
+  // the home screen. Silently ignored where unsupported (notably iOS Safari).
+  const el = document.documentElement;
+  const fs = el.requestFullscreen || el.webkitRequestFullscreen;
+  if (fs) { try { fs.call(el); } catch (_) {} }
+  resize();
+}
+
+gate.addEventListener("pointerdown", begin, { once: true });
+gate.addEventListener("click", begin, { once: true });
+window.addEventListener("keydown", function once(e) {
+  if (e.code === "Space" || e.code === "Enter") {
+    window.removeEventListener("keydown", once);
+    begin();
+  }
+});
+
+// Suppress double-tap zoom and long-press callouts on the infant-facing view.
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+document.addEventListener("contextmenu", (e) => e.preventDefault());
+
+// Cache the app for offline use. Only meaningful over http(s); skipped on
+// file:// so opening the raw file never throws.
+if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  });
+}
+</script>
+</body>
+</html>
